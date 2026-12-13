@@ -36,9 +36,9 @@ const WORKERS: usize = 16;
 const PROGRESS_PREFIX_WIDTH: usize = 75;
 const MAX_PARAM_CHARS: usize = 256;
 const COVER_PIXELS: &str = "1000";
-const SONG_ID_KEY: &str = "OMM_SONG_ID";
-const ALBUM_ID_KEY: &str = "OMM_ALBUM_ID";
-const ARTIST_ID_KEY: &str = "OMM_ARTIST_ID";
+pub(crate) const SONG_ID_KEY: &str = "OMM_SONG_ID";
+pub(crate) const ALBUM_ID_KEY: &str = "OMM_ALBUM_ID";
+pub(crate) const ARTIST_ID_KEY: &str = "OMM_ARTIST_ID";
 const COVER_CACHE: usize = 16;
 const THUMB_CACHE: usize = 64;
 const THUMB_PIXELS: u32 = 160;
@@ -318,7 +318,7 @@ fn read_omm_song_id(tag: &Tag) -> Option<String> {
     read_omm_key(tag, SONG_ID_KEY)
 }
 
-fn read_omm_key(tag: &Tag, key: &str) -> Option<String> {
+pub(crate) fn read_omm_key(tag: &Tag, key: &str) -> Option<String> {
     match tag.tag_type() {
         TagType::Id3v2 => Id3v2Tag::from(tag.clone())
             .into_iter()
@@ -430,7 +430,7 @@ pub(crate) fn check_music_files(path: &Path) -> Result<usize, Box<dyn std::error
     Ok(bad)
 }
 
-fn save_with_ids(
+pub(crate) fn save_with_ids(
     tag: Tag,
     ids: &[(&'static str, String)],
     path: &Path,

@@ -5,6 +5,7 @@ use tracing::{error, info};
 
 mod config;
 mod logging;
+mod lyrics;
 mod organize;
 mod replaygain;
 mod scan;
@@ -14,6 +15,7 @@ mod tag_ui;
 mod update;
 
 use crate::config::load_or_create_config;
+use crate::lyrics::fetch_lyrics;
 use crate::organize::organize_music_files;
 use crate::replaygain::apply_replaygain;
 use crate::scan::scan_for_music;
@@ -59,6 +61,11 @@ enum Commands {
         manual: bool,
     },
 
+    Lyrics {
+        path: Option<PathBuf>,
+        #[arg(short, long)]
+        force: bool,
+    },
     Check {
         path: Option<PathBuf>,
     },
@@ -227,6 +234,36 @@ fn run_tag(path: Option<PathBuf>, force: bool, plain: bool, manual: bool) {
     }
 }
 
+fn run_lyrics(path: Option<PathBuf>, force: bool) {
+    let path = match resolve_path(path) {
+        Ok(path) => path,
+        Err(e) => {
+            error!("{}", e);
+            eprintln!("ERROR: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    if !path.exists() {
+        error!("lyrics target does not exist: {}", path.display());
+        eprintln!("ERROR: Path does not exist: {}", path.display());
+        std::process::exit(1);
+    }
+
+    info!("fetching lyrics for: {}", path.display());
+    println!(
+        "{} Fetching lyrics from lrclib...",
+        style("[1/1]").bold().dim()
+    );
+    println!("  Target: {}", style(path.display()).green());
+
+    if let Err(e) = fetch_lyrics(&path, force) {
+        error!("failed to fetch lyrics: {}", e);
+        eprintln!("ERROR: Failed to fetch lyrics: {}", e);
+        std::process::exit(1);
+    }
+}
+
 fn run_check(path: Option<PathBuf>) {
     let path = match resolve_path(path) {
         Ok(path) => path,
@@ -286,6 +323,7 @@ fn main() {
             plain,
             manual,
         } => run_tag(path, force, plain, manual),
+        Commands::Lyrics { path, force } => run_lyrics(path, force),
         Commands::Check { path } => run_check(path),
         Commands::Update => run_update(),
     }
