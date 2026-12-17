@@ -604,7 +604,55 @@ fn fold_tokens(text: &str) -> HashSet<String> {
         .collect()
 }
 
-pub(crate) fn names_match(a: &str, b: &str) -> bool {
+const DECORATIONS: [&str; 16] = [
+    "deluxe",
+    "edition",
+    "remaster",
+    "remastered",
+    "soundtrack",
+    "motion",
+    "picture",
+    "feat",
+    "ft",
+    "featuring",
+    "single",
+    "ep",
+    "bonus",
+    "expanded",
+    "anniversary",
+    "from",
+];
+
+fn is_decoration(text: &str) -> bool {
+    fold_tokens(text)
+        .iter()
+        .any(|token| DECORATIONS.contains(&token.as_str()))
+}
+
+fn strip_decorations(title: &str) -> &str {
+    let mut rest = title.trim();
+    loop {
+        let cut = match rest.chars().last() {
+            Some(close @ (')' | ']')) => {
+                let open = if close == ')' { '(' } else { '[' };
+                rest.rfind(open)
+                    .filter(|&i| i > 0 && is_decoration(&rest[i + 1..rest.len() - 1]))
+            }
+            _ => [" - ", " \u{2013} ", " \u{2014} "]
+                .iter()
+                .filter_map(|dash| rest.rfind(dash).map(|i| (i, dash.len())))
+                .max_by_key(|(i, _)| *i)
+                .filter(|(i, len)| is_decoration(&rest[i + len..]))
+                .map(|(i, _)| i),
+        };
+        match cut {
+            Some(i) => rest = rest[..i].trim_end(),
+            None => return rest,
+        }
+    }
+}
+
+pub(crate) fn titles_match(a: &str, b: &str) -> bool {
     let (fa, fb) = (fold(a), fold(b));
     if fa.is_empty() || fb.is_empty() {
         return false;
@@ -612,17 +660,21 @@ pub(crate) fn names_match(a: &str, b: &str) -> bool {
     if fa == fb {
         return true;
     }
-    let (short, long) = if fa.len() <= fb.len() {
-        (&fa, &fb)
-    } else {
-        (&fb, &fa)
-    };
-    if short.len() >= 3 && long.contains(short.as_str()) {
-        return true;
-    }
-    let (ta, tb) = (fold_tokens(a), fold_tokens(b));
-    let union = ta.union(&tb).count() as f64;
-    union > 0.0 && ta.intersection(&tb).count() as f64 / union >= 0.75
+    let (ca, cb) = (fold(strip_decorations(a)), fold(strip_decorations(b)));
+    !ca.is_empty() && ca == cb
+}
+
+fn credits(value: &str) -> Vec<String> {
+    std::iter::once(value)
+        .chain(value.split([',', ';', '&', '/']))
+        .map(fold)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+pub(crate) fn names_match(a: &str, b: &str) -> bool {
+    let theirs = credits(b);
+    credits(a).iter().any(|name| theirs.contains(name))
 }
 
 fn is_generic_artist(name: &str) -> bool {
@@ -651,8 +703,15 @@ fn prioritize_artist(names: &mut [String], preferred: &str) {
     }
 }
 
+const MAX_DURATION_GAP_MS: i128 = 10_000;
+
 fn song_matches(song: &OmmSong, existing: &ExistingMeta, title: &str) -> bool {
-    if !names_match(&song.attributes.name, title) {
+    if !titles_match(&song.attributes.name, title) {
+        return false;
+    }
+    if let (Some(remote), Some(local)) = (song.attributes.duration_ms, existing.duration_ms)
+        && (remote as i128 - local as i128).abs() > MAX_DURATION_GAP_MS
+    {
         return false;
     }
 
@@ -687,19 +746,28 @@ fn song_to_candidate(
         .map(|a| a.data)
         .unwrap_or_default();
 
+    let local = existing_album.map(str::trim).filter(|a| !a.is_empty());
+    let same_name = local.is_some_and(|local| {
+        attrs
+            .album_name
+            .as_deref()
+            .is_some_and(|name| titles_match(name, local))
+    });
+
     let position = album_id
         .and_then(|id| albums.iter().position(|a| a.id == id))
         .or_else(|| {
-            existing_album.and_then(|local| {
+            local.and_then(|local| {
                 albums
                     .iter()
-                    .position(|a| names_match(&a.attributes.name, local))
+                    .position(|a| titles_match(&a.attributes.name, local))
             })
         })
-        .unwrap_or(0);
+        .or_else(|| (local.is_none() || same_name).then_some(0));
+    let off_album = position.is_none();
 
     let (album_name, album_artists, album_date, album_artwork, matched_album_id) =
-        match albums.into_iter().nth(position) {
+        match position.and_then(|p| albums.into_iter().nth(p)) {
             Some(a) => (
                 Some(a.attributes.name),
                 a.attributes.artist_names,
@@ -709,18 +777,19 @@ fn song_to_candidate(
             ),
             None => (None, Vec::new(), None, None, None),
         };
+    let own = |value: Option<String>| value.filter(|_| !off_album);
 
     TagCandidate {
         title: attrs.name,
         artists: attrs.artist_names,
-        album: album_name.or(attrs.album_name),
+        album: album_name.or(own(attrs.album_name)),
         album_artists,
-        date: attrs.release_date.or(album_date),
-        track: attrs.track_number,
-        disc: attrs.disc_number,
+        date: own(attrs.release_date).or(album_date),
+        track: attrs.track_number.filter(|_| !off_album),
+        disc: attrs.disc_number.filter(|_| !off_album),
         genre: attrs.genres.filter(|g| !g.is_empty()).map(|g| g.join("; ")),
         isrc: attrs.isrc,
-        artwork: album_artwork.or(attrs.artwork_url),
+        artwork: album_artwork.or(own(attrs.artwork_url)),
         song_id,
         album_id: matched_album_id,
         artist_ids,
@@ -930,7 +999,7 @@ impl Resolver {
                 Ok(songs) => {
                     let mut hits: Vec<OmmSong> = songs
                         .into_iter()
-                        .filter(|song| names_match(&song.attributes.name, variant))
+                        .filter(|song| titles_match(&song.attributes.name, variant))
                         .filter(|song| artist_fits(song, hint.artist.as_deref()))
                         .collect();
                     if let Some(local) = hint.duration_ms {
@@ -1091,7 +1160,7 @@ impl Resolver {
                 Ok(hit) => {
                     let hit = hit
                         .map(|r| r.data)
-                        .filter(|a| names_match(&a.attributes.name, album));
+                        .filter(|a| titles_match(&a.attributes.name, album));
                     if hit.is_some() {
                         found = hit;
                         break;
@@ -1530,7 +1599,7 @@ fn process_file(
         prioritize_artist(&mut candidate.artists, name);
         prioritize_artist(&mut candidate.album_artists, name);
     }
-    if candidate.album_artists.is_empty() {
+    if candidate.album_artists.is_empty() && candidate.album.is_some() {
         candidate.album_artists = candidate.artists.first().cloned().into_iter().collect();
     }
     candidate.album_artists.truncate(1);
@@ -1650,6 +1719,95 @@ mod tests {
         ));
         assert!(!names_match("Daft Punk", "Queen"));
         assert!(!names_match("Li", "Lisa"));
+    }
+
+    #[test]
+    fn titles_match_exactly_apart_from_edition_decoration() {
+        let ost = "Dune: Part Three (Original Motion Picture Soundtrack)";
+        assert!(!titles_match(
+            "Dune: Part Two (Original Motion Picture Soundtrack)",
+            ost
+        ));
+        assert!(!titles_match(
+            "Desert Chant (from \"Dune: Part Three\") - Single",
+            ost
+        ));
+        assert!(!titles_match("Vol. 1", "Vol. 2"));
+        assert!(!titles_match("Song - Part 2", "Song"));
+        assert!(titles_match("Dune: Part Three", ost));
+        assert!(titles_match("Album", "Album (Deluxe Edition)"));
+        assert!(titles_match(
+            "Desert Chant (from \"Dune: Part Three\") - Single",
+            "Desert Chant"
+        ));
+    }
+
+    #[test]
+    fn artists_match_on_any_credit() {
+        assert!(names_match("Hans Zimmer", "Timothée Chalamet, Hans Zimmer"));
+        assert!(!names_match("Hans Zimmer", "Hans Zimmerman"));
+    }
+
+    fn song(album: &str, name: &str) -> OmmSong {
+        OmmSong {
+            id: "omm:song:1".to_string(),
+            attributes: OmmSongAttributes {
+                name: "Desert Chant".to_string(),
+                album_name: Some(name.to_string()),
+                artist_names: vec!["Hans Zimmer".to_string()],
+                isrc: Some("USNLR2601070".to_string()),
+                track_number: Some(1),
+                disc_number: Some(1),
+                genres: None,
+                release_date: Some("2026-10-20".to_string()),
+                artwork_url: Some("https://example.com/a.jpg".to_string()),
+                duration_ms: Some(1000),
+            },
+            relationships: Some(OmmSongRelationships {
+                albums: Some(OmmList {
+                    data: vec![OmmAlbum {
+                        id: "omm:album:9".to_string(),
+                        attributes: OmmAlbumAttributes {
+                            name: album.to_string(),
+                            artist_names: vec!["Hans Zimmer".to_string()],
+                            release_date: Some("2026-10-20".to_string()),
+                            artwork_url: None,
+                            track_count: Some(1),
+                        },
+                    }],
+                }),
+                artists: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn off_album_match_keeps_local_album_data() {
+        let candidate = song_to_candidate(
+            song("Desert Chant - Single", "Desert Chant - Single"),
+            None,
+            None,
+            Some("Dune: Part Three (Original Motion Picture Soundtrack)"),
+        );
+        assert_eq!(candidate.album, None);
+        assert_eq!(candidate.album_id, None);
+        assert_eq!(candidate.date, None);
+        assert_eq!(candidate.track, None);
+        assert_eq!(candidate.artwork, None);
+        assert!(candidate.album_artists.is_empty());
+        assert_eq!(candidate.isrc.as_deref(), Some("USNLR2601070"));
+    }
+
+    #[test]
+    fn matching_album_still_supplies_album_data() {
+        let candidate = song_to_candidate(
+            song("Desert Chant - Single", "Desert Chant - Single"),
+            None,
+            None,
+            Some("Desert Chant - Single"),
+        );
+        assert_eq!(candidate.album_id.as_deref(), Some("omm:album:9"));
+        assert_eq!(candidate.track, Some(1));
     }
 
     #[test]
